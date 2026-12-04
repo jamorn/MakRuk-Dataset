@@ -31,7 +31,18 @@ export function parseTimeToSeconds(input: string): number {
   return 0;
 }
 
-function extractYoutubeId(url: string): string {
+/** seconds -> "mm:ss" (or "h:mm:ss" if >= 1 hour) */
+export function formatSeconds(sec: number): string {
+  const total = Math.max(0, Math.floor(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+export function extractYoutubeId(url: string): string {
   const match = url.match(/(?:v=|youtu\.be\/|embed\/|shorts\/)([a-zA-Z0-9_-]{11})/);
   return match ? match[1] : "";
 }
@@ -41,6 +52,61 @@ export function buildYoutubeTimestampUrl(url: string, seconds: number): string {
   const id = extractYoutubeId(url);
   if (!id) return url.trim();
   return `https://youtu.be/${id}?t=${Math.max(0, Math.floor(seconds))}`;
+}
+
+/**
+ * Parse a full YouTube URL that may already contain a timestamp.
+ * Supports:
+ *   - https://youtu.be/g52IEA7Bmo0?t=621
+ *   - https://youtu.be/g52IEA7Bmo0?t=10m21s
+ *   - https://www.youtube.com/watch?v=g52IEA7Bmo0&t=621s
+ *   - https://www.youtube.com/watch?v=g52IEA7Bmo0&t=10m21s
+ *   - https://youtu.be/g52IEA7Bmo0 (ไม่มี t)
+ *
+ * Returns the bare "canonical" URL (without timestamp), the extracted seconds
+ * (0 if none), and a ready-to-use timestamped link.
+ */
+export function parseYoutubeUrl(rawUrl: string): {
+  videoId: string;
+  cleanUrl: string;
+  seconds: number;
+  timestampUrl: string;
+} {
+  const url = rawUrl.trim();
+  const videoId = extractYoutubeId(url);
+  const cleanUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : url;
+
+  // Grab the t= / start= value (e.g. "621", "621s", "10m21s", "1h2m3s")
+  let seconds = 0;
+  const timeMatch = url.match(/[?&#](?:t|start)=([0-9hms]+)/i);
+  if (timeMatch) {
+    seconds = parseTimeParam(timeMatch[1]);
+  }
+  // Also handle short youtu.be?t=621s form where value includes trailing 's'
+  const timestampUrl = videoId
+    ? `https://youtu.be/${videoId}?t=${Math.max(0, Math.floor(seconds))}`
+    : url;
+
+  return { videoId, cleanUrl, seconds, timestampUrl };
+}
+
+/** Parse a YouTube time parameter like "621", "621s", "10m21s", "1h2m3s" -> seconds */
+function parseTimeParam(value: string): number {
+  const v = value.trim().toLowerCase();
+  if (/^\d+$/.test(v)) return parseInt(v, 10); // pure seconds
+
+  // h/m/s components, e.g. 1h2m3s, 10m21s, 45s
+  const hMatch = v.match(/(\d+)h/);
+  const mMatch = v.match(/(\d+)m/);
+  const sMatch = v.match(/(\d+)s/);
+  const h = hMatch ? parseInt(hMatch[1], 10) : 0;
+  const m = mMatch ? parseInt(mMatch[1], 10) : 0;
+  const s = sMatch ? parseInt(sMatch[1], 10) : 0;
+  if (h || m || s) return h * 3600 + m * 60 + s;
+
+  // fallback: leading digits
+  const lead = v.match(/^\d+/);
+  return lead ? parseInt(lead[0], 10) : 0;
 }
 
 /**

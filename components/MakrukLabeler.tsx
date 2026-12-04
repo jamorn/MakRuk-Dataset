@@ -9,7 +9,9 @@ import {
   buildYoutubeTimestampUrl,
   createEmpty64Cells,
   crop64Cells,
+  formatSeconds,
   parseTimeToSeconds,
+  parseYoutubeUrl,
   toLabeledPieces,
 } from "@/lib/makruk";
 import { submitBatch } from "@/lib/gas";
@@ -25,9 +27,10 @@ export default function MakrukLabeler() {
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
 
   const [youtubeUrl, setYoutubeUrl] = useState(
-    "https://www.youtube.com/watch?v=o-MEbOVwdIM"
+    "https://youtu.be/g52IEA7Bmo0?t=621"
   );
-  const [stopTimeInput, setStopTimeInput] = useState("00:00");
+  // Optional override: ถ้าเว้นว่าง = ใช้วินาทีจาก timestamp ใน URL
+  const [stopTimeInput, setStopTimeInput] = useState("");
 
   // Board region (green box), in CSS px relative to the displayed image
   const [gridBox, setGridBox] = useState<GridBox>({
@@ -164,19 +167,30 @@ export default function MakrukLabeler() {
     setIsSubmitting(true);
     setStatusMessage(null);
 
-    const sec = parseTimeToSeconds(stopTimeInput);
     const frameId = `frame_${Date.now()}`;
     const batchId = `batch_${Date.now()}`;
     const img = imgRef.current;
+
+    // Use the timestamp parsed from the URL (or the mm:ss override if typed).
+    const parsed = parseYoutubeUrl(youtubeUrl);
+    const sec = stopTimeInput.trim()
+      ? parseTimeToSeconds(stopTimeInput)
+      : parsed.seconds;
+    const stopFormatted = stopTimeInput.trim()
+      ? stopTimeInput.trim()
+      : formatSeconds(sec);
+    const linkWithTime = parsed.videoId
+      ? buildYoutubeTimestampUrl(parsed.cleanUrl, sec)
+      : youtubeUrl.trim();
 
     const payload: BatchPayload = {
       frame_id: frameId,
       batch_id: batchId,
       source_name: `${frameId}.png`,
-      youtube_url: youtubeUrl.trim(),
+      youtube_url: parsed.cleanUrl || youtubeUrl.trim(),
       video_time_sec: sec,
-      stop_time_formatted: stopTimeInput.trim() || "00:00",
-      youtube_link_time: buildYoutubeTimestampUrl(youtubeUrl, sec),
+      stop_time_formatted: stopFormatted,
+      youtube_link_time: linkWithTime,
       grid_box_64: gridBox,
       capture_image: {
         base64: capturedImage,
@@ -210,8 +224,18 @@ export default function MakrukLabeler() {
 
   const markedCount = cells.filter((c) => c.piece !== "ว่าง").length;
   const emptyCount = 64 - markedCount;
-  const stopSeconds = parseTimeToSeconds(stopTimeInput);
-  const generatedYtLink = buildYoutubeTimestampUrl(youtubeUrl, stopSeconds);
+
+  // Parse the full URL (may contain ?t=) once; stopTimeInput overrides if present.
+  const parsedUrl = parseYoutubeUrl(youtubeUrl);
+  const stopSeconds = stopTimeInput.trim()
+    ? parseTimeToSeconds(stopTimeInput)
+    : parsedUrl.seconds;
+  const generatedYtLink = parsedUrl.videoId
+    ? buildYoutubeTimestampUrl(parsedUrl.cleanUrl, stopSeconds)
+    : youtubeUrl.trim();
+  const stopTimeDisplay = stopTimeInput.trim()
+    ? stopTimeInput.trim()
+    : formatSeconds(stopSeconds);
 
   return (
     <div
@@ -265,37 +289,51 @@ export default function MakrukLabeler() {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-2 border-t border-slate-800">
-          <div className="md:col-span-6">
-            <label className="block text-xs text-slate-400 mb-1">YouTube URL</label>
+          <div className="md:col-span-7">
+            <label className="block text-xs text-slate-400 mb-1">
+              YouTube URL (วางลิงก์ที่มี timestamp ได้เลย เช่น{" "}
+              <span className="font-mono text-emerald-400">https://youtu.be/g52IEA7Bmo0?t=621</span>)
+            </label>
             <input
               type="text"
               value={youtubeUrl}
               onChange={(e) => setYoutubeUrl(e.target.value)}
-              placeholder="https://www.youtube.com/watch?v=..."
+              placeholder="https://youtu.be/g52IEA7Bmo0?t=621"
               className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-sm focus:outline-none focus:border-emerald-400"
             />
           </div>
           <div className="md:col-span-2">
-            <label className="block text-xs text-slate-400 mb-1">นาทีที่หยุด (mm:ss)</label>
+            <label className="block text-xs text-slate-400 mb-1">
+              แก้เวลา (ไม่บังคับ)
+            </label>
             <input
               type="text"
               value={stopTimeInput}
               onChange={(e) => setStopTimeInput(e.target.value)}
-              placeholder="07:40"
+              placeholder="mm:ss"
               className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-sm font-mono focus:outline-none focus:border-emerald-400"
             />
           </div>
-          <div className="md:col-span-4 flex flex-col justify-end">
+          <div className="md:col-span-3 flex flex-col justify-end">
             <div className="text-xs text-slate-400 truncate">
-              ลิงก์จุดหยุด ({stopSeconds}s):{" "}
-              <a
-                href={generatedYtLink}
-                target="_blank"
-                rel="noreferrer"
-                className="text-emerald-400 underline"
-              >
-                {generatedYtLink || "-"}
-              </a>
+              {parsedUrl.videoId ? (
+                <>
+                  วิดีโอ <span className="font-mono text-slate-300">{parsedUrl.videoId}</span>{" "}
+                  @ {stopSeconds}s ({stopTimeDisplay})
+                  <br />
+                  ลิงก์:{" "}
+                  <a
+                    href={generatedYtLink}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-emerald-400 underline"
+                  >
+                    เปิด
+                  </a>
+                </>
+              ) : (
+                <span className="text-rose-400">ยังไม่พบ Video ID ที่ถูกต้อง</span>
+              )}
             </div>
           </div>
         </div>
@@ -369,7 +407,7 @@ export default function MakrukLabeler() {
         cells={cells}
         markedCount={markedCount}
         emptyCount={emptyCount}
-        stopTimeInput={stopTimeInput}
+        stopTimeInput={stopTimeDisplay}
         generatedYtLink={generatedYtLink}
         isSubmitting={isSubmitting}
         onClose={() => setIsModalOpen(false)}
