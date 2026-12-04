@@ -12,7 +12,7 @@ export type PieceType =
   | "เบี้ยหงาย"
   | "ว่าง";
 
-/** English key used by the GAS backend / ML pipeline */
+/** English key used internally (tray / colour logic). NOT sent to backend. */
 export type PieceEn =
   | "king"
   | "queen"
@@ -21,6 +21,17 @@ export type PieceEn =
   | "rook"
   | "pawn"
   | "promoted_pawn"
+  | "empty";
+
+/** Romanized Thai piece key sent to the GAS backend / ML pipeline */
+export type PieceKey =
+  | "khun" // ขุน (king)
+  | "met" // เม็ด (queen)
+  | "khon" // โคน (bishop)
+  | "ma" // ม้า (knight)
+  | "rua" // เรือ (rook)
+  | "bia" // เบี้ย (pawn)
+  | "bia_up" // เบี้ยหงาย (promoted pawn)
   | "empty";
 
 export interface CellData {
@@ -50,13 +61,19 @@ export interface GridBox {
   height: number;
 }
 
+/** GridBox as sent to backend, with the stage dimensions it was measured in */
+export interface GridBoxPayload extends GridBox {
+  stage_width: number;
+  stage_height: number;
+}
+
 /** A labeled piece row exactly as the GAS backend expects it */
 export interface LabeledPiecePayload {
   coord: string;
   side: Exclude<Side, "none">;
   piece_th: PieceType;
-  piece_en: PieceEn;
-  class_name: string; // e.g. "white_king"
+  piece_en: PieceKey;
+  class_name: string; // e.g. "white_khun"
 }
 
 /** Payload sent to GAS doPost */
@@ -68,7 +85,7 @@ export interface BatchPayload {
   video_time_sec: number;
   stop_time_formatted: string;
   youtube_link_time: string;
-  grid_box_64: GridBox;
+  grid_box_64: GridBoxPayload;
   capture_image: {
     base64: string; // full data URL
     mime_type: string;

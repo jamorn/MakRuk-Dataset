@@ -354,7 +354,11 @@ export default function MakrukLabeler() {
       video_time_sec: sec,
       stop_time_formatted: stopFormatted,
       youtube_link_time: linkWithTime,
-      grid_box_64: gridBox,
+      grid_box_64: {
+        ...gridBox,
+        stage_width: Math.round(stageRef.current?.clientWidth ?? 0),
+        stage_height: Math.round(stageRef.current?.clientHeight ?? 0),
+      },
       capture_image: {
         base64: capturedImage,
         mime_type: "image/png",

@@ -8,10 +8,11 @@
 const ROOT_DRIVE_FOLDER_ID = "1GoNttgWzEq55svYCYjraAm6TkKt2a62h";
 const BATCHES_SHEET_NAME = "Batches";
 const PIECES_SHEET_NAME = "Labeled_Pieces";
-const ORGANIZE_BY_VIDEO = true; // true = สร้างโฟลเดอร์ย่อยตาม YouTube Video ID, false = เก็บในโฟลเดอร์หลักโดยตรง
-// ใช้คนเดียว/ส่วนตัว: ไม่ต้องเปิดไฟล์เป็น public (โฟลเดอร์ MarkrukImage เป็น Restricted)
-// ถ้าอยากให้ไฟล์เปิดดูได้แบบ "Anyone with the link" ค่อยเปลี่ยนเป็น true
-const SHARE_FILES_PUBLICLY = false;
+const ORGANIZE_BY_VIDEO = false; // false = เก็บรูปทั้งหมดในโฟลเดอร์ MarkrukImage ตรง ๆ (ไม่แยก subfolder yt_xxx)
+// เปิดไฟล์ให้ดูได้แบบ "Anyone with the link" เพื่อให้ Python/Colab ดึงรูปผ่าน
+// capture_image_url ได้ตรง ๆ (ต้องสอดคล้องกับสิทธิ์ของโฟลเดอร์ MarkrukImage ด้วย)
+// ถ้าไม่ต้องการให้ใครเปิดดูได้ ให้เปลี่ยนเป็น false (แล้วไฟล์จะสืบทอดสิทธิ์จากโฟลเดอร์)
+const SHARE_FILES_PUBLICLY = true;
 
 function doPost(e) {
   const lock = LockService.getScriptLock();
@@ -89,7 +90,7 @@ function doPost(e) {
         // ถ้าโฟลเดอร์เป็น Restricted ไฟล์จะสืบทอดสิทธิ์จากโฟลเดอร์อัตโนมัติ
         if (SHARE_FILES_PUBLICLY) {
           try {
-            file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Access.VIEW);
+            file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
           } catch (shareErr) {
             driveWarning =
               "อัปโหลดรูปสำเร็จ แต่ตั้งสิทธิ์แชร์ไฟล์ไม่ได้ (อาจถูก org policy บล็อก): " +
@@ -98,7 +99,9 @@ function doPost(e) {
         }
 
         captureDriveFileId = file.getId();
-        captureImageUrl = `https://drive.google.com/file/d/${captureDriveFileId}/view`;
+        // Direct-download URL (works when the file is shared publicly). This is
+        // what Python / Colab / the ML pipeline can fetch straight into PIL/OpenCV.
+        captureImageUrl = `https://drive.google.com/uc?export=download&id=${captureDriveFileId}`;
       } catch (driveErr) {
         // สิทธิ์โฟลเดอร์ Drive มีปัญหา (เช่น ยังไม่ตั้งแชร์ให้บัญชีที่รันสคริปต์)
         driveWarning =
@@ -132,6 +135,8 @@ function doPost(e) {
     );
 
     // 3. บันทึกลงชีต Batches (1 แถวต่อ 1 ชุด Capture ที่มีรูปเดียว)
+    //    NOTE: ไม่เก็บ base64 ลงชีต (ใหญ่เกินไป ~MB/รูป) — เก็บเฉพาะลิงก์ Drive
+    //    รูปจริงอยู่ใน Drive แล้ว; Python/Colab ดึงจาก capture_image_url
     const batchRow = [
       batchId,
       datasetBatch,
@@ -147,7 +152,7 @@ function doPost(e) {
       imgHeight,
       captureDriveFileId,
       captureImageUrl,
-      base64Raw,
+      "", // capture_image_base64 — intentionally left blank (use capture_image_url)
       gridBoxJson,
       JSON.stringify(normalizedPieces),
       normalizedPieces.length,

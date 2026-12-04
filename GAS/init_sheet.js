@@ -24,7 +24,7 @@ const BATCHES_HEADERS = [
   "capture_height",
   "capture_drive_file_id",
   "capture_image_url",
-  "capture_image_base64",
+  "capture_image_base64", // kept for schema stability but left blank (images live in Drive; use capture_image_url)
   "grid_box_64_json",
   "labeled_pieces_json",
   "labeled_count",

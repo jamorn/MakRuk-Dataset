@@ -1,5 +1,17 @@
 import { COLS, ROWS } from "./constants";
-import type { CellData, GridBox, LabeledPiecePayload } from "./types";
+import type { CellData, GridBox, LabeledPiecePayload, PieceEn, PieceKey } from "./types";
+
+/** Map internal English piece key -> romanized Thai key sent to backend */
+const PIECE_EN_TO_KEY: Record<PieceEn, PieceKey> = {
+  king: "khun",
+  queen: "met",
+  bishop: "khon",
+  knight: "ma",
+  rook: "rua",
+  pawn: "bia",
+  promoted_pawn: "bia_up",
+  empty: "empty",
+};
 
 /** Create a fresh 8x8 grid of 64 empty cells */
 export function createEmpty64Cells(): CellData[] {
@@ -173,11 +185,14 @@ export async function crop64Cells(
 export function toLabeledPieces(cells: CellData[]): LabeledPiecePayload[] {
   return cells
     .filter((c) => c.piece !== "ว่าง" && c.side !== "none")
-    .map((c) => ({
-      coord: c.coord,
-      side: c.side as "white" | "red",
-      piece_th: c.piece,
-      piece_en: c.pieceEn,
-      class_name: `${c.side}_${c.pieceEn}`,
-    }));
+    .map((c) => {
+      const key = PIECE_EN_TO_KEY[c.pieceEn] ?? "empty";
+      return {
+        coord: c.coord,
+        side: c.side as "white" | "red",
+        piece_th: c.piece,
+        piece_en: key,
+        class_name: `${c.side}_${key}`,
+      };
+    });
 }
