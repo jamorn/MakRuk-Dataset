@@ -19,8 +19,8 @@ Backend: **Google Apps Script** (`GAS/`) — deploy แยกต่างหา�
 │   └── globals.css         # Tailwind directives
 ├── components/
 │   ├── MakrukLabeler.tsx   # คอมโพเนนต์หลัก (state + logic ทั้งหมด)
-│   ├── BrushBar.tsx        # แถบเลือกตัวหมาก/ฝ่าย
-│   ├── CellGrid.tsx        # ตาราง 8×8 = 64 ช่อง บนกรอบเขียว
+│   ├── PieceTray.tsx       # กองกลางตัวหมาก 2 กอง (ขาว/แดง) + drag source
+│   ├── CellGrid.tsx        # ตาราง 8×8 = 64 ช่อง บนกรอบเขียว + drop target + highlight
 │   └── PreviewModal.tsx    # Modal ตรวจสอบก่อน Submit
 ├── lib/
 │   ├── types.ts            # TypeScript types (CellData, BatchPayload, ...)
@@ -130,11 +130,13 @@ vercel --prod                   # deploy production
 
 | ฟีเจอร์ | รายละเอียด |
 |---|---|
-| เลือกจอ (Screen Share) | `getDisplayMedia` จับภาพ YouTube ที่เปิดอยู่ |
-| Capture 1 รูป | ปุ่มเดียว ตัดเฉพาะกรอบ 64 ช่อง |
-| Grid 8×8 | ลากย้าย/ปรับขนาดกรอบ (ล็อกจัตุรัสได้) |
-| Mark ฝ่าย | คลิกซ้าย = ลงตัวหมาก, คลิกขวา = ล้างเป็น "ว่าง" |
-| 15 ตัวเลือก | ว่าง + 7 หมากขาว + 7 หมากแดง |
+| วาง/อัปโหลดรูป | วางจาก clipboard (Cmd+V / Ctrl+V) หรืออัปโหลดไฟล์ — เปลี่ยนรูปทับได้ตลอดจนพอใจ |
+| Capture 1 รูป | ตัดเฉพาะกรอบ 64 ช่อง (optional: จับภาพหน้าจอแบบเดิม) |
+| Grid 8×8 | ลากย้าย/ปรับขนาดกรอบ (ล็อกจัตุรัสได้) + auto-fit ตามรูป (portrait/landscape) |
+| กองกลาง 2 กอง | ลากตัวหมากจากกองขาว/แดงไปวางในช่อง (จำนวนเหลือแสดงต่อตัว) |
+| Highlight เป้าหมาย | ระหว่างลาก ช่องเป้าหมายติดเขียว = วางได้, แดง = วางไม่ได้ (สีต่าง) |
+| กฎสี | 1 ช่อง = 1 ตัว · แทนที่ได้เฉพาะสีเดียวกัน (ตัวเก่ากลับกอง) · ห้ามสีปนกัน |
+| คืนตัวหมาก | ดับเบิลคลิกช่อง = คืนตัวหมากเข้ากอง |
 | Crop 64 ช่อง | ตัดภาพย่อย 96×96 ต่อช่องสำหรับตรวจสอบ |
 | YouTube timestamp | แปลง `mm:ss` → `youtu.be/...?t=xxx` |
 | Submit → GAS | POST JSON + base64 ไปบันทึก Drive & Sheets |

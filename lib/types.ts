@@ -88,5 +88,7 @@ export interface GasResponse {
   capture_drive_file_id?: string;
   capture_image_url?: string;
   labeled_count?: number;
+  /** Non-fatal warning, e.g. Drive permission/share issue */
+  drive_warning?: string;
   savedCount?: number;
 }

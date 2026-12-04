@@ -4,8 +4,10 @@
  */
 
 const SPREADSHEET_NAME = "Makruk_Thai_Dataset_Sheets"; // ชื่อไฟล์ Google Sheet (ใช้กรณีสร้างไฟล์ใหม่)
-const BATCHES_SHEET_NAME = "Batches";               // ชีตหลัก: 1 แถว = 1 เฟรม/ชุด Capture (แนบรูปเดียว + URL/เวลา + กรอบ 64 ช่อง)
-const PIECES_SHEET_NAME = "Labeled_Pieces";         // ชีตรายละเอียด: 1 แถว = 1 ตัวหมากที่ระบุในชุดนั้น
+// NOTE: BATCHES_SHEET_NAME / PIECES_SHEET_NAME are declared ONCE in code.js.
+// Apps Script shares one global scope across all files, so re-declaring them
+// here with `const` would throw "Identifier has already been declared".
+// We simply reuse the constants from code.js.
 
 const BATCHES_HEADERS = [
   "batch_id",

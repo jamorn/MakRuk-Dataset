@@ -112,21 +112,24 @@ function parseTimeParam(value: string): number {
 /**
  * Crop the board region (gridBox) into 64 individual 96x96 cell images.
  *
- * IMPORTANT: `gridBox` is expressed in *rendered CSS pixels* relative to the
- * displayed image element. We must scale from CSS px to the image's *natural*
- * pixel space (naturalWidth / clientWidth). This fixes the original bug where
- * stage bounds and gridBox were mixed inconsistently.
+ * The image is displayed with CSS `object-contain` inside a stage, so the
+ * visible image is letterboxed (centered with black margins). `gridBox` is
+ * expressed in CSS px relative to the STAGE, while the image is centered
+ * inside it. We therefore subtract the image's offset (renderedRect) and scale
+ * from displayed CSS px to the image's NATURAL pixel space.
  *
- * @param img    the loaded <img> element showing the captured frame
- * @param gridBox board region in CSS px relative to the image element
+ * @param img     the loaded <img> element
+ * @param gridBox board region in CSS px relative to the stage container
  * @param baseCells the 64 cells to receive croppedImage data URLs
+ * @param renderedRect offset + displayed size of the contained image within the stage
  */
 export async function crop64Cells(
   img: HTMLImageElement,
   gridBox: GridBox,
-  baseCells: CellData[]
+  baseCells: CellData[],
+  renderedRect: { offsetX: number; offsetY: number; width: number; height: number }
 ): Promise<CellData[]> {
-  // Ensure the image is decoded & has layout
+  // Ensure the image is decoded & has natural dimensions
   if (!img.complete || img.naturalWidth === 0) {
     await new Promise<void>((resolve, reject) => {
       img.onload = () => resolve();
@@ -134,13 +137,13 @@ export async function crop64Cells(
     });
   }
 
-  const displayedW = img.clientWidth;
-  const displayedH = img.clientHeight;
-  const scaleX = img.naturalWidth / displayedW;
-  const scaleY = img.naturalHeight / displayedH;
+  // Scale factor from displayed (CSS) px -> natural pixels
+  const scaleX = img.naturalWidth / renderedRect.width;
+  const scaleY = img.naturalHeight / renderedRect.height;
 
-  const boardLeft = gridBox.x * scaleX;
-  const boardTop = gridBox.y * scaleY;
+  // Convert stage-relative gridBox into image-natural coordinates
+  const boardLeft = (gridBox.x - renderedRect.offsetX) * scaleX;
+  const boardTop = (gridBox.y - renderedRect.offsetY) * scaleY;
   const cellW = (gridBox.width / 8) * scaleX;
   const cellH = (gridBox.height / 8) * scaleY;
 

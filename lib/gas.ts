@@ -27,6 +27,20 @@ export async function submitBatch(
     throw new Error(`HTTP ${res.status} ${res.statusText}`);
   }
 
-  const data = (await res.json()) as GasResponse;
+  // GAS normally replies with JSON, but when following the redirect chain the
+  // final body can occasionally be an HTML page (e.g. a Drive interstitial)
+  // even though doPost already committed the row. Read as text first and try
+  // to parse JSON; if it isn't JSON, throw a clear, actionable error.
+  const text = await res.text();
+  let data: GasResponse;
+  try {
+    data = JSON.parse(text) as GasResponse;
+  } catch {
+    throw new Error(
+      "เซิร์ฟเวอร์ตอบกลับไม่ใช่ JSON (อาจเป็นหน้า redirect ของ Google) " +
+        "— ตรวจสอบว่า Deploy เป็น 'Anyone' และ doPost ไม่ error " +
+        `(HTTP ${res.status}, ตัวอย่างตอบกลับ: ${text.slice(0, 120).replace(/\s+/g, " ")}…)`
+    );
+  }
   return data;
 }

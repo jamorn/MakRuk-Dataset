@@ -72,3 +72,31 @@ export const PIECE_OPTIONS: PieceOption[] = buildPieceOptions();
 
 /** Default brush = "ขุน (ขาว)" (index 1) */
 export const DEFAULT_BRUSH: PieceOption = PIECE_OPTIONS[1];
+
+/**
+ * Standard starting inventory per side (Thai chess). Promoted pawns are a
+ * transformation of pawns, so we allow up to 8 of them on board.
+ */
+export const PIECE_COUNTS: Record<string, number> = {
+  king: 1,
+  queen: 1,
+  bishop: 2,
+  knight: 2,
+  rook: 2,
+  pawn: 8,
+  promoted_pawn: 8,
+};
+
+/** Tray piece descriptors in display order (side-agnostic) */
+export const TRAY_PIECES: {
+  piece: PieceOption["piece"];
+  pieceEn: PieceOption["pieceEn"];
+}[] = [
+  { piece: "ขุน", pieceEn: "king" },
+  { piece: "เม็ด", pieceEn: "queen" },
+  { piece: "โคน", pieceEn: "bishop" },
+  { piece: "ม้า", pieceEn: "knight" },
+  { piece: "เรือ", pieceEn: "rook" },
+  { piece: "เบี้ย", pieceEn: "pawn" },
+  { piece: "เบี้ยหงาย", pieceEn: "promoted_pawn" },
+];

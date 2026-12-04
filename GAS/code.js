@@ -9,6 +9,9 @@ const ROOT_DRIVE_FOLDER_ID = "1GoNttgWzEq55svYCYjraAm6TkKt2a62h";
 const BATCHES_SHEET_NAME = "Batches";
 const PIECES_SHEET_NAME = "Labeled_Pieces";
 const ORGANIZE_BY_VIDEO = true; // true = สร้างโฟลเดอร์ย่อยตาม YouTube Video ID, false = เก็บในโฟลเดอร์หลักโดยตรง
+// ใช้คนเดียว/ส่วนตัว: ไม่ต้องเปิดไฟล์เป็น public (โฟลเดอร์ MarkrukImage เป็น Restricted)
+// ถ้าอยากให้ไฟล์เปิดดูได้แบบ "Anyone with the link" ค่อยเปลี่ยนเป็น true
+const SHARE_FILES_PUBLICLY = false;
 
 function doPost(e) {
   const lock = LockService.getScriptLock();
@@ -48,38 +51,61 @@ function doPost(e) {
     const gridBoxJson = JSON.stringify(gridBox64);
 
     // 1. จัดการโฟลเดอร์ปลายทางใน Google Drive และอัปโหลดรูปจากการ Capture เพียง 1 รูป
-    const targetFolder = resolveTargetFolder_(ROOT_DRIVE_FOLDER_ID, youtubeUrl);
+    //    NOTE: การอัปโหลด/แชร์ไฟล์ Drive ถูกห่อด้วย try/catch แยก เพื่อไม่ให้ปัญหา
+    //    สิทธิ์ของโฟลเดอร์ (ต้องตั้งแชร์ใหม่) ทำให้ทั้งคำขอล้มเหลว — ข้อมูลจะยัง
+    //    ถูกบันทึกลงชีตได้ พร้อมแนบข้อความเตือนกลับไปให้ frontend แสดง
     const captureObj = payload.capture_image || {};
     const base64Raw = String(captureObj.base64 || payload.capture_image_base64 || "");
 
     let captureDriveFileId = "";
     let captureImageUrl = "";
     let mimeType = String(captureObj.mime_type || "image/jpeg");
-    let imgWidth = captureObj.width ?? "";
-    let imgHeight = captureObj.height ?? "";
+    const imgWidth = captureObj.width ?? "";
+    const imgHeight = captureObj.height ?? "";
+    let driveWarning = "";
+    let folderName = "";
 
     if (base64Raw) {
-      const parsed = parseBase64DataUrl_(base64Raw, mimeType);
-      mimeType = parsed.mimeType;
-      const ext = mimeType.includes("png") ? "png" : "jpg";
-      const safeBaseName = sourceName.replace(/\.(png|jpg|jpeg|webp)$/i, "");
-      const fileName = `${frameId}_${safeBaseName}.${ext}`;
+      try {
+        const targetFolder = resolveTargetFolder_(ROOT_DRIVE_FOLDER_ID, youtubeUrl);
+        folderName = targetFolder.getName();
+        const parsed = parseBase64DataUrl_(base64Raw, mimeType);
+        mimeType = parsed.mimeType;
+        const ext = mimeType.includes("png") ? "png" : "jpg";
+        const safeBaseName = sourceName.replace(/\.(png|jpg|jpeg|webp)$/i, "");
+        const fileName = `${frameId}_${safeBaseName}.${ext}`;
 
-      const blob = Utilities.newBlob(
-        Utilities.base64Decode(parsed.base64Data),
-        mimeType,
-        fileName
-      );
-      const file = targetFolder.createFile(blob);
-      file.setDescription(
-        `frame_id=${frameId} | time=${stopTimeFormatted} (${videoTimeSec}s) | url=${youtubeLinkTime}`
-      );
+        const blob = Utilities.newBlob(
+          Utilities.base64Decode(parsed.base64Data),
+          mimeType,
+          fileName
+        );
+        const file = targetFolder.createFile(blob);
+        file.setDescription(
+          `frame_id=${frameId} | time=${stopTimeFormatted} (${videoTimeSec}s) | url=${youtubeLinkTime}`
+        );
 
-      // เปิดสิทธิ์ดูผ่านลิงก์เพื่อให้ Python / Colab ดึงภาพไปประมวลผลต่อได้สะดวก
-      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Access.VIEW);
+        // เปิดสิทธิ์ดูผ่านลิงก์เฉพาะเมื่อตั้งใจให้เป็น public (ใช้คนเดียว = false)
+        // ถ้าโฟลเดอร์เป็น Restricted ไฟล์จะสืบทอดสิทธิ์จากโฟลเดอร์อัตโนมัติ
+        if (SHARE_FILES_PUBLICLY) {
+          try {
+            file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Access.VIEW);
+          } catch (shareErr) {
+            driveWarning =
+              "อัปโหลดรูปสำเร็จ แต่ตั้งสิทธิ์แชร์ไฟล์ไม่ได้ (อาจถูก org policy บล็อก): " +
+              (shareErr && shareErr.message ? shareErr.message : String(shareErr));
+          }
+        }
 
-      captureDriveFileId = file.getId();
-      captureImageUrl = `https://drive.google.com/uc?export=view&id=${captureDriveFileId}`;
+        captureDriveFileId = file.getId();
+        captureImageUrl = `https://drive.google.com/file/d/${captureDriveFileId}/view`;
+      } catch (driveErr) {
+        // สิทธิ์โฟลเดอร์ Drive มีปัญหา (เช่น ยังไม่ตั้งแชร์ให้บัญชีที่รันสคริปต์)
+        driveWarning =
+          "อัปโหลดรูปไป Google Drive ไม่สำเร็จ (ตรวจสอบการแชร์โฟลเดอร์ ROOT_DRIVE_FOLDER_ID ว่าบัญชีที่รันสคริปต์มีสิทธิ์แก้ไข): " +
+          (driveErr && driveErr.message ? driveErr.message : String(driveErr));
+        console.error(driveWarning);
+      }
     }
 
     // 2. เตรียมรายการตัวหมากที่ระบุ (ช่องที่ไม่ได้ระบุถือเป็นว่าง)
@@ -154,10 +180,11 @@ function doPost(e) {
       status: "success",
       batch_id: batchId,
       frame_id: frameId,
-      folder_name: targetFolder.getName(),
+      folder_name: folderName,
       capture_drive_file_id: captureDriveFileId,
       capture_image_url: captureImageUrl,
-      labeled_count: normalizedPieces.length
+      labeled_count: normalizedPieces.length,
+      drive_warning: driveWarning
     });
   } catch (err) {
     return jsonResponse_({

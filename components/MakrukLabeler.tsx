@@ -1,10 +1,10 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import BrushBar from "./BrushBar";
 import CellGrid from "./CellGrid";
+import PieceTray from "./PieceTray";
 import PreviewModal from "./PreviewModal";
-import { DEFAULT_BRUSH, GAS_API_URL } from "@/lib/constants";
+import { GAS_API_URL } from "@/lib/constants";
 import {
   buildYoutubeTimestampUrl,
   createEmpty64Cells,
@@ -15,9 +15,13 @@ import {
   toLabeledPieces,
 } from "@/lib/makruk";
 import { submitBatch } from "@/lib/gas";
-import type { BatchPayload, CellData, GridBox, PieceOption } from "@/lib/types";
+import type { BatchPayload, CellData, GridBox, PieceEn, Side } from "@/lib/types";
 
 type DragMode = "move" | "resize" | null;
+
+// Fallback initial box; it gets repositioned to fit the real rendered image
+// once an image is loaded (so portrait / landscape both work).
+const DEFAULT_GRID: GridBox = { x: 0, y: 0, width: 300, height: 300 };
 
 export default function MakrukLabeler() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -33,23 +37,82 @@ export default function MakrukLabeler() {
   const [stopTimeInput, setStopTimeInput] = useState("");
 
   // Board region (green box), in CSS px relative to the displayed image
-  const [gridBox, setGridBox] = useState<GridBox>({
-    x: 470,
-    y: 45,
-    width: 400,
-    height: 400,
-  });
+  const [gridBox, setGridBox] = useState<GridBox>(DEFAULT_GRID);
   const [lockSquare, setLockSquare] = useState(true);
+  // Zoom of the image+grid (1 = 100%). Implemented as CSS transform: scale on
+  // the wrapper; crop math uses getBoundingClientRect so it stays correct.
+  const [zoom, setZoom] = useState(1);
   const [dragMode, setDragMode] = useState<DragMode>(null);
   const dragStart = useRef({ x: 0, y: 0 });
 
+  // cells = source of truth for the board (1 piece per cell, no mixed colours)
   const [cells, setCells] = useState<CellData[]>(() => createEmpty64Cells());
-  const [activeBrush, setActiveBrush] = useState<PieceOption>(DEFAULT_BRUSH);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  // --- Screen capture ---
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  // Robust drag payload: HTML5 dataTransfer can be empty on drop in some
+  // browsers (esp. macOS Safari/Chrome). We mirror the payload in a ref.
+  const dragDataRef = useRef<{ side: Side; pieceEn: PieceEn } | null>(null);
+
+  // Highlight state while dragging over the grid
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+
+  /**
+   * Compute the actual drawn rect of the image inside the stage container,
+   * given `object-contain` behaviour. Returns offsets (left/top) + size of the
+   * visible image, in CSS px relative to the stage.
+   */
+  const getRenderedRect = useCallback((): {
+    offsetX: number;
+    offsetY: number;
+    width: number;
+    height: number;
+  } | null => {
+    const stage = stageRef.current;
+    const img = imgRef.current;
+    if (!stage || !img || !img.naturalWidth || !img.naturalHeight) return null;
+    // The wrapper is scaled by `zoom` with transform-origin: center center.
+    // getBoundingClientRect gives us SCREEN px; we invert the scale about the
+    // stage centre to recover the wrapper's LOCAL (unscaled) coordinate space,
+    // so gridBox coords and crop math stay consistent at any zoom level.
+    const stageRect = stage.getBoundingClientRect();
+    const imgRect = img.getBoundingClientRect();
+    const cx = stageRect.width / 2;
+    const cy = stageRect.height / 2;
+    // local = center + (screen - stageOrigin - center) / zoom
+    const localLeft = cx + (imgRect.left - stageRect.left - cx) / zoom;
+    const localTop = cy + (imgRect.top - stageRect.top - cy) / zoom;
+    const width = imgRect.width / zoom;
+    const height = imgRect.height / zoom;
+    if (width <= 0 || height <= 0) return null;
+    return { offsetX: localLeft, offsetY: localTop, width, height };
+  }, [zoom]);
+
+  // Fit the board box to the FULL rendered image on first load, so the grid
+  // exactly covers the uploaded image. A square box is used (board is 1:1);
+  // it is sized to the shorter side and centred on the image.
+  const autoFitGrid = useCallback(() => {
+    const rect = getRenderedRect();
+    if (!rect) return;
+    const side = Math.round(Math.min(rect.width, rect.height));
+    setGridBox({
+      x: Math.round(rect.offsetX + (rect.width - side) / 2),
+      y: Math.round(rect.offsetY + (rect.height - side) / 2),
+      width: side,
+      height: side,
+    });
+  }, [getRenderedRect]);
+
+  const applyCapturedImage = useCallback((dataUrl: string) => {
+    setCapturedImage(dataUrl);
+    setStatusMessage(
+      "โหลดรูปแล้ว — ลากกรอบสีเขียวให้ตรงกระดาน แล้วมาร์คตัวหมากในช่อง"
+    );
+  }, []);
+
+  // --- Screen capture (optional path) ---
   const startScreenShare = useCallback(async () => {
     setStatusMessage(null);
     try {
@@ -67,88 +130,162 @@ export default function MakrukLabeler() {
     }
   }, []);
 
-  // Capture the current video frame, then crop the 64 cells once the <img>
-  // has been rendered (we wait for onLoad via a pending state).
-  const handleCaptureAndCrop64 = useCallback(() => {
+  const handleCaptureFromVideo = useCallback(() => {
     const video = videoRef.current;
     if (!video || !video.videoWidth || !video.videoHeight) return;
-
     const snap = document.createElement("canvas");
     snap.width = video.videoWidth;
     snap.height = video.videoHeight;
     const ctx = snap.getContext("2d");
     if (!ctx) return;
-
     ctx.drawImage(video, 0, 0, snap.width, snap.height);
-    setCapturedImage(snap.toDataURL("image/png"));
-    setCells(createEmpty64Cells());
-    setStatusMessage(
-      "Capture แล้ว — ปรับกรอบสีเขียวให้ตรงกระดาน แล้วกด 'ตรวจสอบ & Submit'"
-    );
-  }, []);
+    applyCapturedImage(snap.toDataURL("image/png"));
+  }, [applyCapturedImage]);
 
-  // When the captured <img> finishes loading, crop the cells for the preview.
-  const handleImageLoaded = useCallback(async () => {
-    if (!imgRef.current) return;
-    const cropped = await crop64Cells(imgRef.current, gridBox, cells);
-    setCells(cropped);
-  }, [gridBox, cells]);
+  // --- Upload / paste image ---
+  const handleFileUpload = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      if (!file.type.startsWith("image/")) {
+        setStatusMessage("กรุณาเลือกไฟล์รูปภาพ");
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") applyCapturedImage(reader.result);
+      };
+      reader.readAsDataURL(file);
+      e.target.value = ""; // allow re-selecting the same file
+    },
+    [applyCapturedImage]
+  );
 
-  // Re-crop when the user opens the preview (captures latest gridBox position)
-  const handleOpenPreviewModal = useCallback(async () => {
-    if (!capturedImage || !imgRef.current) return;
-    const cropped = await crop64Cells(imgRef.current, gridBox, cells);
-    setCells(cropped);
-    setIsModalOpen(true);
-  }, [capturedImage, gridBox, cells]);
+  // Paste image from clipboard (Cmd+V / Ctrl+V)
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.startsWith("image/")) {
+          const file = items[i].getAsFile();
+          if (!file) continue;
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (typeof reader.result === "string") applyCapturedImage(reader.result);
+          };
+          reader.readAsDataURL(file);
+          e.preventDefault();
+          break;
+        }
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [applyCapturedImage]);
 
-  // --- Drag handling for the board box ---
+  // --- Drag handling for the board box (window listeners so drag never "sticks") ---
   const handleMouseDown = (e: React.MouseEvent, mode: Exclude<DragMode, null>) => {
     e.stopPropagation();
+    e.preventDefault();
     setDragMode(mode);
     dragStart.current = { x: e.clientX, y: e.clientY };
   };
 
-  const handleMouseMove = useCallback(
-    (e: React.MouseEvent) => {
-      if (!dragMode) return;
-      const dx = e.clientX - dragStart.current.x;
-      const dy = e.clientY - dragStart.current.y;
-
+  useEffect(() => {
+    if (!dragMode) return;
+    const onMove = (e: MouseEvent) => {
+      const dx = (e.clientX - dragStart.current.x) / zoom;
+      const dy = (e.clientY - dragStart.current.y) / zoom;
       if (dragMode === "move") {
         setGridBox((prev) => ({ ...prev, x: prev.x + dx, y: prev.y + dy }));
       } else if (dragMode === "resize") {
         setGridBox((prev) => {
-          const nextW = Math.max(160, prev.width + dx);
-          const nextH = lockSquare ? nextW : Math.max(160, prev.height + dy);
+          const nextW = Math.max(120, prev.width + dx);
+          const nextH = lockSquare ? nextW : Math.max(120, prev.height + dy);
           return { ...prev, width: nextW, height: nextH };
         });
       }
       dragStart.current = { x: e.clientX, y: e.clientY };
-    },
-    [dragMode, lockSquare]
-  );
+    };
+    const onUp = () => setDragMode(null);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [dragMode, lockSquare, zoom]);
 
-  const handleMouseUp = useCallback(() => setDragMode(null), []);
+  const resetGridBox = useCallback(() => {
+    autoFitGrid();
+    setStatusMessage("จัดกรอบให้พอดีรูปใหม่แล้ว (การมาร์คยังอยู่)");
+  }, [autoFitGrid]);
 
-  // --- Cell marking ---
-  const handleCellClick = (index: number) => {
-    setCells((prev) =>
-      prev.map((cell, idx) =>
+  // --- Drag & drop placement ---
+  // Map pieceEn -> Thai piece label
+  const pieceEnToTh = useCallback((en: PieceEn) => {
+    const map: Record<PieceEn, CellData["piece"]> = {
+      king: "ขุน",
+      queen: "เม็ด",
+      bishop: "โคน",
+      knight: "ม้า",
+      rook: "เรือ",
+      pawn: "เบี้ย",
+      promoted_pawn: "เบี้ยหงาย",
+      empty: "ว่าง",
+    };
+    return map[en] ?? "ว่าง";
+  }, []);
+
+    // Check whether a cell accepts a given (side) piece: empty or same colour.
+  const cellAccepts = (index: number, side: Side) => {
+    const target = cells[index];
+    if (!target) return false;
+    return target.piece === "ว่าง" || target.side === "none" || target.side === side;
+  };
+
+  const handleDragEnterCell = (index: number) => {
+    setHoveredIndex(index);
+  };
+  const handleDragLeaveCell = (index: number) => {
+    setHoveredIndex((cur) => (cur === index ? null : cur));
+  };
+
+  const handleDropPiece = (index: number, dataRaw: string) => {
+    // Parse dataTransfer "side:pieceEn"; fall back to the ref mirror.
+    const [sideRaw, pieceEnRaw] = (dataRaw || "").split(":");
+    let side = (sideRaw || dragDataRef.current?.side) as Side | undefined;
+    let pieceEn = (pieceEnRaw || dragDataRef.current?.pieceEn) as PieceEn | undefined;
+    setHoveredIndex(null);
+    if (side !== "white" && side !== "red") return;
+    if (!pieceEn) return;
+
+    setCells((prev) => {
+      const target = prev[index];
+      // Reject if target already holds a DIFFERENT colour (no mixing colours)
+      if (target.piece !== "ว่าง" && target.side !== "none" && target.side !== side) {
+        setStatusMessage(
+          "วางไม่ได้: ช่องนี้มีตัวหมากอีกสีอยู่ (ห้ามสีปนกัน) — ดับเบิลคลิกเพื่อลบก่อน"
+        );
+        return prev;
+      }
+      // Same colour or empty -> replace (old piece implicitly returns to tray)
+      return prev.map((cell, idx) =>
         idx === index
           ? {
               ...cell,
-              side: activeBrush.side,
-              piece: activeBrush.piece,
-              pieceEn: activeBrush.pieceEn,
+              side: side as Side,
+              piece: pieceEnToTh(pieceEn as PieceEn),
+              pieceEn: pieceEn as PieceEn,
             }
           : cell
-      )
     );
+    });
   };
 
-  const handleCellRightClick = (e: React.MouseEvent, index: number) => {
-    e.preventDefault();
+  // Double-click a cell -> return its piece to the tray (clear the cell)
+  const handleCellDoubleClick = (index: number) => {
     setCells((prev) =>
       prev.map((cell, idx) =>
         idx === index
@@ -158,10 +295,37 @@ export default function MakrukLabeler() {
     );
   };
 
+  const clearAllMarks = () => {
+    setCells(createEmpty64Cells());
+    setStatusMessage("ล้างการวางทั้งหมดแล้ว (ตัวหมากกลับเข้ากองครบ)");
+  };
+
+  // Reset back to a clean "first page" ready for the next frame:
+  // clears the image + marks, re-centres the grid, keeps the YouTube URL/time
+  // so the user can just paste the next screenshot and submit again.
+  const resetForNext = useCallback(() => {
+    setCapturedImage(null);
+    setCells(createEmpty64Cells());
+    setHoveredIndex(null);
+    setZoom(1);
+    setGridBox(DEFAULT_GRID);
+    setIsModalOpen(false);
+  }, []);
+
+  // --- Open preview modal with freshly cropped images (labels preserved) ---
+  const handleOpenPreviewModal = useCallback(async () => {
+    if (!capturedImage || !imgRef.current) return;
+    const rect = getRenderedRect();
+    if (!rect) return;
+    const cropped = await crop64Cells(imgRef.current, gridBox, cells, rect);
+    setCells(cropped); // keeps side/piece; only adds croppedImage
+    setIsModalOpen(true);
+  }, [capturedImage, gridBox, cells, getRenderedRect]);
+
   // --- Submit ---
   const handleSubmitDataset = async () => {
     if (!capturedImage) {
-      setStatusMessage("ยังไม่มีภาพ Capture กรุณา Capture ก่อน");
+      setStatusMessage("ยังไม่มีรูป กรุณาวาง/อัปโหลดรูปก่อน");
       return;
     }
     setIsSubmitting(true);
@@ -171,7 +335,6 @@ export default function MakrukLabeler() {
     const batchId = `batch_${Date.now()}`;
     const img = imgRef.current;
 
-    // Use the timestamp parsed from the URL (or the mm:ss override if typed).
     const parsed = parseYoutubeUrl(youtubeUrl);
     const sec = stopTimeInput.trim()
       ? parseTimeToSeconds(stopTimeInput)
@@ -204,18 +367,28 @@ export default function MakrukLabeler() {
     try {
       const data = await submitBatch(GAS_API_URL, payload);
       if (data.status === "success") {
-        setIsModalOpen(false);
         const count = data.labeled_count ?? payload.labeled_pieces.length;
-        setStatusMessage(
-          `Submit สำเร็จ (${frameId}) — บันทึก ${count} ช่องขึ้น Drive & Sheet แล้ว`
-        );
+        const driveIssue = data.drive_warning;
+        // Back to a fresh page for the next frame, then show the result.
+        resetForNext();
+        if (driveIssue) {
+          setStatusMessage(
+            `✅ บันทึก ${count} ช่องขึ้น Sheet แล้ว (${frameId}) — Ready ชิ้นถัดไป | ⚠️ Drive: ${driveIssue}`
+          );
+        } else {
+          setStatusMessage(
+            `✅ Submit สำเร็จ (${frameId}) — บันทึก ${count} ช่องขึ้น Drive & Sheet แล้ว — Ready ชิ้นถัดไป`
+          );
+        }
       } else {
-        setStatusMessage(`เกิดข้อผิดพลาด: ${data.message ?? "ไม่ทราบสาเหตุ"}`);
+        setStatusMessage(
+          `❌ เกิดข้อผิดพลาดจากเซิร์ฟเวอร์: ${data.message ?? "ไม่ทราบสาเหตุ"}`
+        );
       }
     } catch (err) {
       console.error(err);
       setStatusMessage(
-        `ส่งข้อมูลไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`
+        `❌ ส่งข้อมูลไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
       setIsSubmitting(false);
@@ -225,7 +398,6 @@ export default function MakrukLabeler() {
   const markedCount = cells.filter((c) => c.piece !== "ว่าง").length;
   const emptyCount = 64 - markedCount;
 
-  // Parse the full URL (may contain ?t=) once; stopTimeInput overrides if present.
   const parsedUrl = parseYoutubeUrl(youtubeUrl);
   const stopSeconds = stopTimeInput.trim()
     ? parseTimeToSeconds(stopTimeInput)
@@ -238,11 +410,7 @@ export default function MakrukLabeler() {
     : formatSeconds(stopSeconds);
 
   return (
-    <div
-      className="min-h-screen bg-slate-950 text-slate-100 p-4 select-none"
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-    >
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-4">
       {/* Top control bar */}
       <div className="max-w-6xl mx-auto bg-slate-900 border border-slate-800 rounded-2xl p-4 mb-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -251,43 +419,61 @@ export default function MakrukLabeler() {
               Makruk 64-Cell Grid Labeler
             </h1>
             <p className="text-xs text-slate-400">
-              กรอบสีเขียวครอบเฉพาะ 64 ช่อง | ไม่ได้ระบุ = ว่าง | คลิกซ้าย = Mark | คลิกขวา = ล้าง
+              วาง/อัปโหลดรูป → ลากกรอบสีเขียวทับกระดาน → คลิกซ้ายมาร์ค / คลิกขวาล้าง → Submit
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-1.5 text-xs bg-slate-800 px-3 py-2 rounded-xl border border-slate-700 cursor-pointer">
+            {/* Paste via Ctrl/Cmd+V */}
+            <button
+              onClick={() =>
+                setStatusMessage(
+                  "กด Cmd+V (Mac) หรือ Ctrl+V (Windows) เพื่อวางรูปจาก clipboard"
+                )
+              }
+              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 rounded-xl text-sm font-medium cursor-pointer"
+            >
+              📋 วางรูป (Cmd+V)
+            </button>
+
+            {/* Upload file */}
+            <label className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 rounded-xl text-sm font-medium cursor-pointer">
+              📁 อัปโหลดรูป
               <input
-                type="checkbox"
-                checked={lockSquare}
-                onChange={(e) => setLockSquare(e.target.checked)}
-                className="accent-emerald-400"
+                type="file"
+                accept="image/*"
+                onChange={handleFileUpload}
+                className="hidden"
               />
-              ล็อกกรอบจัตุรัส (1:1)
             </label>
+
+            {/* Optional: screen share capture (desktop only) */}
             <button
               onClick={startScreenShare}
-              className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 rounded-xl text-sm font-medium cursor-pointer"
+              className="px-3 py-2 bg-slate-700 hover:bg-slate-600 rounded-xl text-xs cursor-pointer"
+              title="จับภาพหน้าจอ (desktop เท่านั้น)"
             >
-              1. เลือกจอ YouTube
+              จับภาพหน้าจอ
             </button>
             <button
-              onClick={handleCaptureAndCrop64}
-              disabled={!isStreaming}
-              className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-700 text-slate-950 font-bold rounded-xl text-sm cursor-pointer"
+              onClick={handleCaptureFromVideo}
+              disabled={!isStreaming || !!capturedImage}
+              className="px-3 py-2 bg-slate-700 hover:bg-slate-600 disabled:bg-slate-800 disabled:text-slate-600 rounded-xl text-xs cursor-pointer"
             >
-              2. Capture
+              Capture
             </button>
+
             <button
               onClick={handleOpenPreviewModal}
               disabled={!capturedImage}
               className="px-4 py-2 bg-amber-400 hover:bg-amber-300 disabled:bg-slate-700 text-slate-950 font-bold rounded-xl text-sm cursor-pointer"
             >
-              3. ตรวจสอบ & Submit
+              ตรวจสอบ & Submit
             </button>
           </div>
         </div>
 
+        {/* URL + time */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-2 border-t border-slate-800">
           <div className="md:col-span-7">
             <label className="block text-xs text-slate-400 mb-1">
@@ -319,9 +505,7 @@ export default function MakrukLabeler() {
               {parsedUrl.videoId ? (
                 <>
                   วิดีโอ <span className="font-mono text-slate-300">{parsedUrl.videoId}</span>{" "}
-                  @ {stopSeconds}s ({stopTimeDisplay})
-                  <br />
-                  ลิงก์:{" "}
+                  @ {stopSeconds}s ({stopTimeDisplay}){" "}
                   <a
                     href={generatedYtLink}
                     target="_blank"
@@ -338,6 +522,56 @@ export default function MakrukLabeler() {
           </div>
         </div>
 
+        {/* Toolbar: lock + zoom + reset box + clear marks */}
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800">
+          <label className="inline-flex items-center gap-1.5 text-xs bg-slate-800 px-3 py-1.5 rounded-lg border border-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={lockSquare}
+              onChange={(e) => setLockSquare(e.target.checked)}
+              className="accent-emerald-400"
+            />
+            ล็อกกรอบจัตุรัส (1:1)
+          </label>
+
+          {/* Zoom control */}
+          <div className="inline-flex items-center gap-2 text-xs bg-slate-800 px-3 py-1.5 rounded-lg border border-slate-700">
+            <span className="text-slate-300">🔍 ซูม</span>
+            <input
+              type="range"
+              min={0.5}
+              max={2}
+              step={0.05}
+              value={zoom}
+              onChange={(e) => setZoom(parseFloat(e.target.value))}
+              className="accent-emerald-400 w-28"
+            />
+            <span className="font-mono text-emerald-300 w-10 text-right">
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              onClick={() => setZoom(1)}
+              className="text-[11px] bg-slate-700 hover:bg-slate-600 px-2 py-0.5 rounded cursor-pointer"
+              title="รีเซ็ตซูมเป็น 100%"
+            >
+              100%
+            </button>
+          </div>
+
+          <button
+            onClick={resetGridBox}
+            className="text-xs bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-lg border border-slate-700 cursor-pointer"
+          >
+            ↺ รีเซ็ตกรอบ (พอดีรูป)
+          </button>
+          <button
+            onClick={clearAllMarks}
+            className="text-xs bg-rose-900/60 hover:bg-rose-800 border border-rose-700 px-3 py-1.5 rounded-lg cursor-pointer"
+          >
+            🗑 ล้างการมาร์คทั้งหมด
+          </button>
+        </div>
+
         {statusMessage && (
           <div className="text-xs px-3 py-2 rounded-lg bg-emerald-950/60 border border-emerald-700 text-emerald-300">
             {statusMessage}
@@ -345,60 +579,87 @@ export default function MakrukLabeler() {
         )}
       </div>
 
-      <BrushBar
-        activeBrush={activeBrush}
-        onSelect={setActiveBrush}
-        markedCount={markedCount}
-        emptyCount={emptyCount}
+      <PieceTray
+        cells={cells}
+        onDragStart={(side, pieceEn) => {
+          dragDataRef.current = { side, pieceEn };
+        }}
+        onDragEnd={() => {
+          dragDataRef.current = null;
+          setHoveredIndex(null);
+        }}
       />
 
-      {/* Video / captured image + green board box */}
-      <div className="relative w-full max-w-6xl mx-auto aspect-video bg-black rounded-2xl overflow-hidden border border-slate-800">
+      {/* Image stage + green board box */}
+      <div ref={stageRef} className="relative w-full max-w-6xl mx-auto min-h-[70vh] h-[70vh] bg-black rounded-2xl overflow-hidden border border-slate-800">
         <video
           ref={videoRef}
           autoPlay
           playsInline
-          className={`w-full h-full object-fill ${capturedImage ? "hidden" : "block"}`}
+          className={`absolute inset-0 w-full h-full object-contain ${capturedImage || !isStreaming ? "hidden" : "block"}`}
         />
-        {capturedImage && (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            ref={imgRef}
-            src={capturedImage}
-            alt="Captured Board"
-            onLoad={handleImageLoaded}
-            className="w-full h-full object-fill"
-          />
-        )}
 
-        {/* Green 64-cell box */}
+        {/* Zoom layer: scales the image + green grid box together (centred). */}
         <div
-          style={{
-            left: `${gridBox.x}px`,
-            top: `${gridBox.y}px`,
-            width: `${gridBox.width}px`,
-            height: `${gridBox.height}px`,
-          }}
-          className="absolute border-2 border-emerald-400 shadow-[0_0_18px_rgba(16,185,129,0.35)]"
+          className="absolute inset-0"
+          style={{ transform: `scale(${zoom})`, transformOrigin: "center center" }}
         >
+          {capturedImage ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              ref={imgRef}
+              src={capturedImage}
+              alt="ปลากรอบกระดาน"
+              className="absolute inset-0 w-full h-full object-contain"
+              draggable={false}
+              onLoad={autoFitGrid}
+            />
+          ) : (
+            !isStreaming && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center text-center gap-2 text-slate-500 text-sm">
+                <span className="text-3xl">📋</span>
+                <span>วางรูปด้วย Cmd+V / Ctrl+V หรือกดปุ่ม "อัปโหลดรูป"</span>
+              </div>
+            )
+          )}
+
+          {/* Green 64-cell box */}
           <div
-            onMouseDown={(e) => handleMouseDown(e, "move")}
-            className="absolute -top-6 left-0 bg-emerald-400 text-slate-950 text-[11px] font-bold px-2 py-0.5 rounded-t cursor-move whitespace-nowrap"
+            style={{
+              left: `${gridBox.x}px`,
+              top: `${gridBox.y}px`,
+              width: `${gridBox.width}px`,
+              height: `${gridBox.height}px`,
+            }}
+            className="absolute border-2 border-emerald-400 shadow-[0_0_18px_rgba(16,185,129,0.35)]"
           >
-            ⠿ กรอบ 64 ช่อง (ลากย้าย)
+            <div
+              onMouseDown={(e) => handleMouseDown(e, "move")}
+              className="absolute -top-6 left-0 bg-emerald-400 text-slate-950 text-[11px] font-bold px-2 py-0.5 rounded-t cursor-move whitespace-nowrap"
+            >
+              ⠿ กรอบ 64 ช่อง (ลากย้าย)
+            </div>
+
+            <CellGrid
+              cells={cells}
+              onCellDoubleClick={handleCellDoubleClick}
+              onDropPiece={handleDropPiece}
+              onDragEnterCell={handleDragEnterCell}
+              onDragLeaveCell={handleDragLeaveCell}
+              hoveredIndex={hoveredIndex}
+              hoveredValid={
+                hoveredIndex !== null &&
+                !!dragDataRef.current &&
+                cellAccepts(hoveredIndex, dragDataRef.current.side)
+              }
+            />
+
+            <div
+              onMouseDown={(e) => handleMouseDown(e, "resize")}
+              className="absolute -bottom-2.5 -right-2.5 w-5 h-5 bg-emerald-400 border-2 border-slate-950 rounded-full cursor-nwse-resize"
+              title="ลากปรับขนาดกรอบ 64 ช่อง"
+            />
           </div>
-
-          <CellGrid
-            cells={cells}
-            onCellClick={handleCellClick}
-            onCellRightClick={handleCellRightClick}
-          />
-
-          <div
-            onMouseDown={(e) => handleMouseDown(e, "resize")}
-            className="absolute -bottom-2.5 -right-2.5 w-5 h-5 bg-emerald-400 border-2 border-slate-950 rounded-full cursor-nwse-resize"
-            title="ลากปรับขนาดกรอบ 64 ช่อง"
-          />
         </div>
       </div>
 
