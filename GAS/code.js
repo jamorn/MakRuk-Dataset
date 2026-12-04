@@ -1,0 +1,271 @@
+
+/**
+ * Google Apps Script สำหรับ Makruk Dataset:
+ * - doPost(e): อัปโหลดรูปจากการ Capture (1 รูปต่อ 1 ชุด) ลงโฟลเดอร์ใน Google Drive + บันทึกลงชีต Batches และ Labeled_Pieces
+ * - doGet(e): ส่งออกข้อมูล JSON สำหรับ Python / Next.js (รองรับ ?batch_id=... หรือ ?frame_id=... หรือดึงทั้งหมด)
+ */
+
+const ROOT_DRIVE_FOLDER_ID = "1GoNttgWzEq55svYCYjraAm6TkKt2a62h";
+const BATCHES_SHEET_NAME = "Batches";
+const PIECES_SHEET_NAME = "Labeled_Pieces";
+const ORGANIZE_BY_VIDEO = true; // true = สร้างโฟลเดอร์ย่อยตาม YouTube Video ID, false = เก็บในโฟลเดอร์หลักโดยตรง
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+
+    if (!e || !e.postData || !e.postData.contents) {
+      return jsonResponse_({ status: "error", message: "ไม่พบข้อมูล postData" });
+    }
+
+    const payload = JSON.parse(e.postData.contents);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const batchesSheet = ss.getSheetByName(BATCHES_SHEET_NAME);
+    const piecesSheet = ss.getSheetByName(PIECES_SHEET_NAME);
+
+    if (!batchesSheet || !piecesSheet) {
+      return jsonResponse_({
+        status: "error",
+        message: "ไม่พบชีต Batches หรือ Labeled_Pieces กรุณารัน setupMakrukDatasetSheets ก่อน"
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const frameId = String(payload.frame_id || `frame_${Date.now()}`);
+    const batchId = String(payload.batch_id || `batch_${Date.now()}`);
+    const datasetBatch = payload.dataset_batch ?? "";
+    const sourceName = String(payload.source_name || `${frameId}.jpg`);
+
+    const youtubeUrl = String(payload.youtube_url || "");
+    const videoTimeSec = Number(payload.video_time_sec || 0);
+    const stopTimeFormatted = String(payload.stop_time_formatted || formatSeconds_(videoTimeSec));
+    const youtubeLinkTime = String(
+      payload.youtube_link_time || buildYoutubeLink_(youtubeUrl, videoTimeSec)
+    );
+
+    const gridBox64 = payload.grid_box_64 || {};
+    const gridBoxJson = JSON.stringify(gridBox64);
+
+    // 1. จัดการโฟลเดอร์ปลายทางใน Google Drive และอัปโหลดรูปจากการ Capture เพียง 1 รูป
+    const targetFolder = resolveTargetFolder_(ROOT_DRIVE_FOLDER_ID, youtubeUrl);
+    const captureObj = payload.capture_image || {};
+    const base64Raw = String(captureObj.base64 || payload.capture_image_base64 || "");
+
+    let captureDriveFileId = "";
+    let captureImageUrl = "";
+    let mimeType = String(captureObj.mime_type || "image/jpeg");
+    let imgWidth = captureObj.width ?? "";
+    let imgHeight = captureObj.height ?? "";
+
+    if (base64Raw) {
+      const parsed = parseBase64DataUrl_(base64Raw, mimeType);
+      mimeType = parsed.mimeType;
+      const ext = mimeType.includes("png") ? "png" : "jpg";
+      const safeBaseName = sourceName.replace(/\.(png|jpg|jpeg|webp)$/i, "");
+      const fileName = `${frameId}_${safeBaseName}.${ext}`;
+
+      const blob = Utilities.newBlob(
+        Utilities.base64Decode(parsed.base64Data),
+        mimeType,
+        fileName
+      );
+      const file = targetFolder.createFile(blob);
+      file.setDescription(
+        `frame_id=${frameId} | time=${stopTimeFormatted} (${videoTimeSec}s) | url=${youtubeLinkTime}`
+      );
+
+      // เปิดสิทธิ์ดูผ่านลิงก์เพื่อให้ Python / Colab ดึงภาพไปประมวลผลต่อได้สะดวก
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Access.VIEW);
+
+      captureDriveFileId = file.getId();
+      captureImageUrl = `https://drive.google.com/uc?export=view&id=${captureDriveFileId}`;
+    }
+
+    // 2. เตรียมรายการตัวหมากที่ระบุ (ช่องที่ไม่ได้ระบุถือเป็นว่าง)
+    const rawLabeled = Array.isArray(payload.labeled_pieces) ? payload.labeled_pieces : [];
+    const normalizedPieces = rawLabeled
+      .filter((item) => item && item.coord && item.piece_en !== "ว่าง" && item.side !== "none")
+      .map((item) => {
+        const side = String(item.side || "");
+        const pieceEn = String(item.piece_en || "");
+        const pieceTh = String(item.piece_th || "");
+        const className = String(item.class_name || `${side}_${pieceEn}`);
+        return {
+          coord: String(item.coord).trim(),
+          side,
+          piece_th: pieceTh,
+          piece_en: pieceEn,
+          class_name: className
+        };
+      });
+
+    const unlabeledRule = String(
+      payload.unlabeled_as_empty_rule ||
+        "ช่องที่ไม่ได้ระบุใน labeled_pieces ถือว่าเป็นว่าง (ไม่มีตัวหมากหรือถูกกินออกไปแล้ว)"
+    );
+
+    // 3. บันทึกลงชีต Batches (1 แถวต่อ 1 ชุด Capture ที่มีรูปเดียว)
+    const batchRow = [
+      batchId,
+      datasetBatch,
+      frameId,
+      sourceName,
+      nowIso,
+      youtubeUrl,
+      videoTimeSec,
+      stopTimeFormatted,
+      youtubeLinkTime,
+      mimeType,
+      imgWidth,
+      imgHeight,
+      captureDriveFileId,
+      captureImageUrl,
+      base64Raw,
+      gridBoxJson,
+      JSON.stringify(normalizedPieces),
+      normalizedPieces.length,
+      unlabeledRule
+    ];
+    batchesSheet.appendRow(batchRow);
+
+    // 4. บันทึกลงชีต Labeled_Pieces (เฉพาะช่องที่ระบุตัวหมาก)
+    if (normalizedPieces.length > 0) {
+      const pieceRows = normalizedPieces.map((p) => [
+        batchId,
+        frameId,
+        youtubeUrl,
+        videoTimeSec,
+        youtubeLinkTime,
+        p.coord,
+        p.side,
+        p.piece_th,
+        p.piece_en,
+        p.class_name,
+        captureDriveFileId,
+        captureImageUrl,
+        gridBoxJson
+      ]);
+      const startRow = piecesSheet.getLastRow() + 1;
+      piecesSheet.getRange(startRow, 1, pieceRows.length, pieceRows[0].length).setValues(pieceRows);
+    }
+
+    return jsonResponse_({
+      status: "success",
+      batch_id: batchId,
+      frame_id: frameId,
+      folder_name: targetFolder.getName(),
+      capture_drive_file_id: captureDriveFileId,
+      capture_image_url: captureImageUrl,
+      labeled_count: normalizedPieces.length
+    });
+  } catch (err) {
+    return jsonResponse_({
+      status: "error",
+      message: err && err.message ? err.message : String(err)
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function doGet(e) {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const batchesSheet = ss.getSheetByName(BATCHES_SHEET_NAME);
+    const piecesSheet = ss.getSheetByName(PIECES_SHEET_NAME);
+
+    const filterBatchId = e && e.parameter ? String(e.parameter.batch_id || "").trim() : "";
+    const filterFrameId = e && e.parameter ? String(e.parameter.frame_id || "").trim() : "";
+
+    const batches = sheetToObjects_(batchesSheet).filter((row) => {
+      if (filterBatchId && String(row.batch_id) !== filterBatchId) return false;
+      if (filterFrameId && String(row.frame_id) !== filterFrameId) return false;
+      return true;
+    });
+
+    const pieces = sheetToObjects_(piecesSheet).filter((row) => {
+      if (filterBatchId && String(row.batch_id) !== filterBatchId) return false;
+      if (filterFrameId && String(row.frame_id) !== filterFrameId) return false;
+      return true;
+    });
+
+    return jsonResponse_({
+      status: "success",
+      total_batches: batches.length,
+      total_labeled_pieces: pieces.length,
+      batches: batches,
+      labeled_pieces: pieces,
+      data: pieces // คงคีย์ data ไว้ให้เข้ากับโค้ด Python ที่อ่าน payload["data"] ได้ทันที
+    });
+  } catch (err) {
+    return jsonResponse_({
+      status: "error",
+      message: err && err.message ? err.message : String(err)
+    });
+  }
+}
+
+/**
+ * หาหรือสร้างโฟลเดอร์ปลายทางใน Google Drive
+ */
+function resolveTargetFolder_(rootFolderId, youtubeUrl) {
+  const rootFolder = DriveApp.getFolderById(rootFolderId);
+  if (!ORGANIZE_BY_VIDEO) return rootFolder;
+
+  const videoId = extractYoutubeId_(youtubeUrl);
+  const subFolderName = videoId ? `yt_${videoId}` : "yt_general";
+
+  const existing = rootFolder.getFoldersByName(subFolderName);
+  if (existing.hasNext()) {
+    return existing.next();
+  }
+  return rootFolder.createFolder(subFolderName);
+}
+
+function extractYoutubeId_(url) {
+  if (!url) return "";
+  const match = String(url).match(/(?:v=|youtu\.be\/|embed\/|shorts\/)([a-zA-Z0-9_-]{11})/);
+  return match ? match[1] : "";
+}
+
+function buildYoutubeLink_(url, seconds) {
+  const vid = extractYoutubeId_(url);
+  const sec = Math.max(0, Math.floor(Number(seconds) || 0));
+  return vid ? `https://youtu.be/${vid}?t=${sec}` : String(url || "");
+}
+
+function formatSeconds_(sec) {
+  const total = Math.max(0, Math.floor(Number(sec) || 0));
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function parseBase64DataUrl_(dataUrl, fallbackMime) {
+  const str = String(dataUrl).trim();
+  const match = str.match(/^data:([^;]+);base64,(.+)$/);
+  if (match) {
+    return { mimeType: match[1], base64Data: match[2] };
+  }
+  return { mimeType: fallbackMime || "image/jpeg", base64Data: str };
+}
+
+function sheetToObjects_(sheet) {
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  const values = sheet.getDataRange().getValues();
+  const headers = values[0];
+  return values.slice(1).map((row) => {
+    const obj = {};
+    headers.forEach((h, i) => {
+      obj[h] = row[i];
+    });
+    return obj;
+  });
+}
+
+function jsonResponse_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(
+    ContentService.MimeType.JSON
+  );
+}
