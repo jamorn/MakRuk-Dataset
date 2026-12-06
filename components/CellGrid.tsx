@@ -73,7 +73,13 @@ export default function CellGrid({
                 {cell.coord}
               </span>
               {isMarked && (
-                <span className="px-1 py-0.5 rounded bg-slate-950/85 text-[10px] font-bold shadow text-center leading-tight pointer-events-none">
+                <span
+                  className={`px-1 py-0.5 rounded text-[10px] font-bold shadow text-center leading-tight pointer-events-none ${
+                    cell.side === "white"
+                      ? "bg-sky-100 text-sky-950 ring-1 ring-sky-400"
+                      : "bg-rose-600 text-white ring-1 ring-rose-300"
+                  }`}
+                >
                   {cell.piece}
                   <br />
                   <span className="text-[9px] font-normal">

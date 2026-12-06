@@ -36,9 +36,29 @@ function doPost(e) {
     }
 
     const nowIso = new Date().toISOString();
-    const frameId = String(payload.frame_id || `frame_${Date.now()}`);
-    const batchId = String(payload.batch_id || `batch_${Date.now()}`);
-    const datasetBatch = payload.dataset_batch ?? "";
+    // edit mode: payload.edit === true + payload.dataset_batch = dataset ที่จะแก้
+    const isEdit = payload.edit === true;
+    let mapping = null;
+    if (isEdit) {
+      mapping = findBatchMappingByDataset_(batchesSheet, payload.dataset_batch);
+      if (!mapping) {
+        return jsonResponse_({
+          status: "error",
+          message: "ไม่พบ dataset ที่จะแก้ไข: " + String(payload.dataset_batch)
+        });
+      }
+    }
+
+    const frameId = String(payload.frame_id || (mapping ? mapping.row.frame_id : `frame_${Date.now()}`));
+    const batchId = String(payload.batch_id || (mapping ? mapping.row.batch_id : `batch_${Date.now()}`));
+    // dataset = ลำดับอัตโนมัติตามจำนวนแถวที่มีอยู่แล้วในชีต Batches (+1)
+    // (ถ้าส่ง dataset_batch มาเอง จะใช้ค่านั้นก่อน)
+    const existingRows = Math.max(0, batchesSheet.getLastRow() - 1);
+    const datasetBatch = isEdit
+      ? payload.dataset_batch
+      : payload.dataset_batch != null && payload.dataset_batch !== ""
+        ? payload.dataset_batch
+        : existingRows + 1;
     const sourceName = String(payload.source_name || `${frameId}.jpg`);
 
     const youtubeUrl = String(payload.youtube_url || "");
@@ -65,6 +85,13 @@ function doPost(e) {
     const imgHeight = captureObj.height ?? "";
     let driveWarning = "";
     let folderName = "";
+
+    // ใน edit mode ถ้าไม่ได้ส่ง base64 มาใหม่ = คงรูปเดิมไว้
+    if (isEdit && !base64Raw && mapping) {
+      captureDriveFileId = String(mapping.row.capture_drive_file_id || "");
+      captureImageUrl = String(mapping.row.capture_image_url || "");
+      mimeType = String(mapping.row.capture_mime_type || mimeType);
+    }
 
     if (base64Raw) {
       try {
@@ -142,14 +169,14 @@ function doPost(e) {
       datasetBatch,
       frameId,
       sourceName,
-      nowIso,
+      isEdit && mapping ? mapping.row.created_at || nowIso : nowIso,
       youtubeUrl,
       videoTimeSec,
       stopTimeFormatted,
       youtubeLinkTime,
       mimeType,
-      imgWidth,
-      imgHeight,
+      imgWidth || (isEdit && mapping ? mapping.row.capture_width : ""),
+      imgHeight || (isEdit && mapping ? mapping.row.capture_height : ""),
       captureDriveFileId,
       captureImageUrl,
       "", // capture_image_base64 — intentionally left blank (use capture_image_url)
@@ -158,9 +185,22 @@ function doPost(e) {
       normalizedPieces.length,
       unlabeledRule
     ];
-    batchesSheet.appendRow(batchRow);
+
+    if (isEdit && mapping) {
+      // อัปเดตแถวเดิม: เขียนทับทั้งแถวที่ rowIndex
+      batchesSheet
+        .getRange(mapping.rowIndex, 1, 1, batchRow.length)
+        .setValues([batchRow]);
+    } else {
+      batchesSheet.appendRow(batchRow);
+    }
 
     // 4. บันทึกลงชีต Labeled_Pieces (เฉพาะช่องที่ระบุตัวหมาก)
+    //    - new: ต่อท้ายแถวใหม่
+    //    - edit: ลบแถวเก่าของ batch นี้ทิ้งก่อน แล้วเขียนใหม่
+    if (isEdit && mapping) {
+      deletePieceRowsForBatch_(piecesSheet, mapping.row.batch_id);
+    }
     if (normalizedPieces.length > 0) {
       const pieceRows = normalizedPieces.map((p) => [
         batchId,
@@ -183,6 +223,8 @@ function doPost(e) {
 
     return jsonResponse_({
       status: "success",
+      updated: isEdit,
+      dataset: datasetBatch,
       batch_id: batchId,
       frame_id: frameId,
       folder_name: folderName,
@@ -222,13 +264,33 @@ function doGet(e) {
       return true;
     });
 
+    // Group pieces by batch_id and keep only the compact fields.
+    const piecesByBatch = {};
+    pieces.forEach((p) => {
+      const bid = String(p.batch_id);
+      (piecesByBatch[bid] = piecesByBatch[bid] || []).push({
+        coord: p.coord,
+        side: p.side,
+        piece_th: p.piece_th,
+        piece_en: p.piece_en,
+        class_name: p.class_name
+      });
+    });
+
+    // Compact output: one entry per dataset = dataset number + image URL + pieces only.
+    const data = batches.map((b) => ({
+      dataset: b.dataset_batch,
+      capture_image_url: b.capture_image_url,
+      youtube_link_time: b.youtube_link_time,
+      grid_box_64: parseJsonSafe_(b.grid_box_64_json),
+      labeled_pieces: piecesByBatch[String(b.batch_id)] || []
+    }));
+
     return jsonResponse_({
       status: "success",
-      total_batches: batches.length,
+      total_datasets: data.length,
       total_labeled_pieces: pieces.length,
-      batches: batches,
-      labeled_pieces: pieces,
-      data: pieces // คงคีย์ data ไว้ให้เข้ากับโค้ด Python ที่อ่าน payload["data"] ได้ทันที
+      data: data
     });
   } catch (err) {
     return jsonResponse_({
@@ -281,6 +343,55 @@ function parseBase64DataUrl_(dataUrl, fallbackMime) {
     return { mimeType: match[1], base64Data: match[2] };
   }
   return { mimeType: fallbackMime || "image/jpeg", base64Data: str };
+}
+
+/** Parse a JSON string safely; return {} on empty/invalid. */
+function parseJsonSafe_(str) {
+  try {
+    if (!str) return {};
+    return JSON.parse(str);
+  } catch (e) {
+    return {};
+  }
+}
+
+/**
+ * หาแถวในชีต Batches ที่ตรงกับ dataset ที่ต้องการแก้ไข
+ * คืน { rowIndex (1-based), row (object) } หรือ null ถ้าไม่พบ
+ */
+function findBatchMappingByDataset_(batchesSheet, dataset) {
+  if (!batchesSheet || batchesSheet.getLastRow() < 2) return null;
+  const values = batchesSheet.getDataRange().getValues();
+  const headers = values[0];
+  const idx = {};
+  headers.forEach((h, i) => (idx[h] = i));
+  const target = String(dataset).trim();
+  for (let r = 1; r < values.length; r++) {
+    if (String(values[r][idx["dataset_batch"]]).trim() === target) {
+      const row = {};
+      headers.forEach((h, i) => (row[h] = values[r][i]));
+      return { rowIndex: r + 1, row };
+    }
+  }
+  return null;
+}
+
+/**
+ * ลบทุกแถวในชีต Labeled_Pieces ที่ batch_id ตรงกัน (สำหรับEDIT แล้วเขียนใหม่)
+ * ลบจากล่างขึ้นบนเพื่อไม่ให้ index เลื่อน
+ */
+function deletePieceRowsForBatch_(piecesSheet, batchId) {
+  if (!piecesSheet || piecesSheet.getLastRow() < 2) return;
+  const values = piecesSheet.getDataRange().getValues();
+  const headers = values[0];
+  const bidCol = headers.indexOf("batch_id");
+  if (bidCol < 0) return;
+  const target = String(batchId);
+  for (let r = values.length - 1; r >= 1; r--) {
+    if (String(values[r][bidCol]) === target) {
+      piecesSheet.deleteRow(r + 1);
+    }
+  }
 }
 
 function sheetToObjects_(sheet) {

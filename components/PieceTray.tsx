@@ -32,8 +32,8 @@ export default function PieceTray({ cells, onDragStart, onDragEnd }: PieceTrayPr
           const disabled = remaining <= 0;
           const pieceColor =
             side === "white"
-              ? "bg-sky-100 text-sky-950 border-sky-400"
-              : "bg-rose-100 text-rose-950 border-rose-400";
+              ? "bg-white text-slate-900 border-sky-500 ring-1 ring-sky-400"
+              : "bg-rose-600 text-white border-rose-300 ring-1 ring-rose-300";
           return (
             <div
               key={`${side}-${p.pieceEn}`}

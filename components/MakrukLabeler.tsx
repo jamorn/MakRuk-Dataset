@@ -14,8 +14,9 @@ import {
   parseYoutubeUrl,
   toLabeledPieces,
 } from "@/lib/makruk";
-import { submitBatch } from "@/lib/gas";
-import type { BatchPayload, CellData, GridBox, PieceEn, Side } from "@/lib/types";
+import { driveFileIdFromUrl, submitBatch, updateDatasetInCache } from "@/lib/gas";
+import type { BatchPayload, CellData, DatasetItem, GridBox, PieceEn, Side } from "@/lib/types";
+import { COLS, ROWS } from "@/lib/constants";
 
 type DragMode = "move" | "resize" | null;
 
@@ -23,7 +24,37 @@ type DragMode = "move" | "resize" | null;
 // once an image is loaded (so portrait / landscape both work).
 const DEFAULT_GRID: GridBox = { x: 0, y: 0, width: 300, height: 300 };
 
-export default function MakrukLabeler() {
+interface MakrukLabelerProps {
+  editItem?: DatasetItem | null;
+  onClearEdit?: () => void;
+  onOpenManager?: () => void;
+}
+
+// romanized key -> internal (pieceEn, th, side-agnostic)
+const KEY_TO_PIECE: Record<string, { pieceEn: PieceEn; piece: CellData["piece"] }> = {
+  khun: { pieceEn: "king", piece: "ขุน" },
+  met: { pieceEn: "queen", piece: "เม็ด" },
+  khon: { pieceEn: "bishop", piece: "โคน" },
+  ma: { pieceEn: "knight", piece: "ม้า" },
+  rua: { pieceEn: "rook", piece: "เรือ" },
+  bia: { pieceEn: "pawn", piece: "เบี้ย" },
+  bia_up: { pieceEn: "promoted_pawn", piece: "เบี้ยหงาย" },
+};
+
+function coordToIndex(coord: string): number {
+  const col = coord[0];
+  const row = coord.slice(1);
+  const c = COLS.indexOf(col as (typeof COLS)[number]);
+  const r = ROWS.indexOf(row as (typeof ROWS)[number]);
+  if (c < 0 || r < 0) return -1;
+  return r * 8 + c;
+}
+
+export default function MakrukLabeler({
+  editItem,
+  onClearEdit,
+  onOpenManager,
+}: MakrukLabelerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
@@ -50,6 +81,8 @@ export default function MakrukLabeler() {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  // dataset ที่กำลังแก้ไข (null = สร้างใหม่)
+  const [editingDataset, setEditingDataset] = useState<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   // Robust drag payload: HTML5 dataTransfer can be empty on drop in some
@@ -111,6 +144,68 @@ export default function MakrukLabeler() {
       "โหลดรูปแล้ว — ลากกรอบสีเขียวให้ตรงกระดาน แล้วมาร์คตัวหมากในช่อง"
     );
   }, []);
+
+  // โหลด dataset เดิมมาแก้ไข: ดึงรูปจาก Drive → dataURL, เติมหมาก/URL/เวลา/grid
+  useEffect(() => {
+    if (!editItem) return;
+    let cancelled = false;
+    (async () => {
+      setStatusMessage(`กำลังโหลด dataset ${editItem.dataset} …`);
+      try {
+        const fileId = driveFileIdFromUrl(editItem.capture_image_url);
+        const imgUrl = fileId
+          ? `https://lh3.googleusercontent.com/d/${fileId}=w2000`
+          : editItem.capture_image_url;
+        const resp = await fetch(imgUrl);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        const dataUrl: string = await new Promise((resolve, reject) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(String(fr.result));
+          fr.onerror = () => reject(fr.error);
+          fr.readAsDataURL(blob);
+        });
+        if (cancelled) return;
+
+        // เติมช่องจาก labeled_pieces
+        const nextCells = createEmpty64Cells();
+        editItem.labeled_pieces.forEach((p) => {
+          const idx = coordToIndex(p.coord);
+          const map = KEY_TO_PIECE[p.piece_en as string];
+          if (idx < 0 || !map) return;
+          nextCells[idx] = {
+            ...nextCells[idx],
+            side: p.side as Side,
+            piece: map.piece,
+            pieceEn: map.pieceEn,
+          };
+        });
+
+        // URL + เวลา
+        setYoutubeUrl(editItem.youtube_link_time);
+        const parsedEdit = parseYoutubeUrl(editItem.youtube_link_time);
+        if (parsedEdit.videoId) {
+          setStopTimeInput(formatSeconds(parsedEdit.seconds));
+        }
+
+        setEditingDataset(String(editItem.dataset));
+        setCells(nextCells);
+        setCapturedImage(dataUrl);
+        setStatusMessage(
+          `✏️ กำลังแก้ไข dataset ${editItem.dataset} — แก้ไขแล้วกด "ตรวจสอบ & Submit"`
+        );
+      } catch (err) {
+        if (!cancelled) {
+          setStatusMessage(
+            `❌ โหลดรูป dataset ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [editItem]);
 
   // --- Screen capture (optional path) ---
   const startScreenShare = useCallback(async () => {
@@ -310,7 +405,15 @@ export default function MakrukLabeler() {
     setZoom(1);
     setGridBox(DEFAULT_GRID);
     setIsModalOpen(false);
-  }, []);
+    setEditingDataset(null);
+    if (onClearEdit) onClearEdit();
+  }, [onClearEdit]);
+
+  // ยกเลิกการแก้ไข: reset แล้วกลับไปหน้า "จัดการ Dataset"
+  const cancelEdit = useCallback(() => {
+    resetForNext();
+    if (onOpenManager) onOpenManager();
+  }, [resetForNext, onOpenManager]);
 
   // --- Open preview modal with freshly cropped images (labels preserved) ---
   const handleOpenPreviewModal = useCallback(async () => {
@@ -346,6 +449,8 @@ export default function MakrukLabeler() {
       ? buildYoutubeTimestampUrl(parsed.cleanUrl, sec)
       : youtubeUrl.trim();
 
+    const isEditMode = editingDataset != null;
+
     const payload: BatchPayload = {
       frame_id: frameId,
       batch_id: batchId,
@@ -359,29 +464,52 @@ export default function MakrukLabeler() {
         stage_width: Math.round(stageRef.current?.clientWidth ?? 0),
         stage_height: Math.round(stageRef.current?.clientHeight ?? 0),
       },
+      // edit mode: ไม่ส่ง base64 → GAS คงรูปเดิมไว้ (ไม่แตะรูป)
       capture_image: {
-        base64: capturedImage,
+        base64: isEditMode ? "" : capturedImage,
         mime_type: "image/png",
-        width: img?.naturalWidth ?? 0,
-        height: img?.naturalHeight ?? 0,
+        width: isEditMode ? 0 : img?.naturalWidth ?? 0,
+        height: isEditMode ? 0 : img?.naturalHeight ?? 0,
       },
       labeled_pieces: toLabeledPieces(cells),
     };
+
+    if (isEditMode) {
+      payload.edit = true;
+      payload.dataset_batch = editingDataset as string;
+    }
 
     try {
       const data = await submitBatch(GAS_API_URL, payload);
       if (data.status === "success") {
         const count = data.labeled_count ?? payload.labeled_pieces.length;
         const driveIssue = data.drive_warning;
+        const wasEdit = editingDataset != null;
+        const editedDataset = editingDataset;
+        if (wasEdit) {
+          // จำค่าที่เพิ่งส่ง: pieces/grid/url/time = ค่าจริงใน Sheet แล้ว (200 OK)
+          // merge เก็บ capture_image_url และ property อื่นเดิมไว้
+          updateDatasetInCache(editedDataset as string, {
+            dataset: editedDataset as string,
+            youtube_link_time: payload.youtube_link_time,
+            grid_box_64: payload.grid_box_64,
+            labeled_pieces: payload.labeled_pieces,
+          });
+        }
         // Back to a fresh page for the next frame, then show the result.
         resetForNext();
+        if (wasEdit && onOpenManager) {
+          // edit mode: กลับไปหน้า "จัดการ Dataset" ทันที
+          onOpenManager();
+          return;
+        }
         if (driveIssue) {
           setStatusMessage(
-            `✅ บันทึก ${count} ช่องขึ้น Sheet แล้ว (${frameId}) — Ready ชิ้นถัดไป | ⚠️ Drive: ${driveIssue}`
+            `✅ ${wasEdit ? "อัปเดต" : "บันทึก"} ${count} ช่อง${wasEdit ? ` (dataset ${editedDataset})` : " ขึ้น Sheet"} — Ready ชิ้นถัดไป | ⚠️ Drive: ${driveIssue}`
           );
         } else {
           setStatusMessage(
-            `✅ Submit สำเร็จ (${frameId}) — บันทึก ${count} ช่องขึ้น Drive & Sheet แล้ว — Ready ชิ้นถัดไป`
+            `✅ ${wasEdit ? `อัปเดต dataset ${editedDataset} สำเร็จ` : "Submit สำเร็จ"} — ${wasEdit ? "" : "บันทึก "}${count} ช่อง${wasEdit ? "" : " ขึ้น Drive & Sheet แล้ว"} — Ready ชิ้นถัดไป`
           );
         }
       } else {
@@ -428,6 +556,14 @@ export default function MakrukLabeler() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenManager && (
+              <button
+                onClick={onOpenManager}
+                className="px-3.5 py-2 bg-fuchsia-600 hover:bg-fuchsia-500 rounded-xl text-sm font-medium cursor-pointer"
+              >
+                🗂 จัดการ Dataset
+              </button>
+            )}
             {/* Paste via Ctrl/Cmd+V */}
             <button
               onClick={() =>
@@ -576,6 +712,18 @@ export default function MakrukLabeler() {
           </button>
         </div>
 
+        {editingDataset != null && (
+          <div className="text-xs px-3 py-2 rounded-lg bg-amber-950/60 border border-amber-700 text-amber-300 flex items-center justify-between gap-2">
+            <span>✏️ กำลังแก้ไข dataset {editingDataset}</span>
+            <button
+              onClick={cancelEdit}
+              className="px-2 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded cursor-pointer"
+            >
+              ยกเลิกการแก้ไข
+            </button>
+          </div>
+        )}
+
         {statusMessage && (
           <div className="text-xs px-3 py-2 rounded-lg bg-emerald-950/60 border border-emerald-700 text-emerald-300">
             {statusMessage}
@@ -616,7 +764,19 @@ export default function MakrukLabeler() {
               alt="ปลากรอบกระดาน"
               className="absolute inset-0 w-full h-full object-contain"
               draggable={false}
-              onLoad={autoFitGrid}
+              onLoad={() => {
+                if (editItem && editItem.grid_box_64) {
+                  const g = editItem.grid_box_64;
+                  setGridBox({
+                    x: g.x,
+                    y: g.y,
+                    width: g.width,
+                    height: g.height,
+                  });
+                } else {
+                  autoFitGrid();
+                }
+              }}
             />
           ) : (
             !isStreaming && (

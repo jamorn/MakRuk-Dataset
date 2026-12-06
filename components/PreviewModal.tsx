@@ -1,6 +1,8 @@
 "use client";
 
+import React, { useCallback, useMemo, useState } from "react";
 import type { CellData } from "@/lib/types";
+import { toLabeledPieces } from "@/lib/makruk";
 
 interface PreviewModalProps {
   open: boolean;
@@ -14,6 +16,9 @@ interface PreviewModalProps {
   onSubmit: () => void;
 }
 
+// จำนวนขุนทั้งหมดบนกระดานควรเป็น 2 ตัวเสมอ (ขาว 1 + แดง 1)
+const EXPECTED_KINGS = 2;
+
 export default function PreviewModal({
   open,
   cells,
@@ -25,6 +30,44 @@ export default function PreviewModal({
   onClose,
   onSubmit,
 }: PreviewModalProps) {
+  const [copied, setCopied] = useState(false);
+  const [showJson, setShowJson] = useState(false);
+
+  // JSON ของการวางตำแหน่งหมาก — ใช้ toLabeledPieces() ให้ตรงกับ payload ที่ส่ง backend
+  const piecesJson = useMemo(
+    () => JSON.stringify(toLabeledPieces(cells), null, 2),
+    [cells]
+  );
+
+  // นับขุน (king) ทั้งหมดที่วางไว้
+  const kingCount = useMemo(
+    () => cells.filter((c) => c.pieceEn === "king" && c.side !== "none").length,
+    [cells]
+  );
+  const kingsIncomplete = kingCount < EXPECTED_KINGS;
+
+  const copyJson = useCallback(async () => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard) {
+        await navigator.clipboard.writeText(piecesJson);
+      } else {
+        throw new Error("no clipboard");
+      }
+    } catch {
+      // Fallback: hidden textarea + execCommand
+      const ta = document.createElement("textarea");
+      ta.value = piecesJson;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  }, [piecesJson]);
+
   if (!open) return null;
 
   return (
@@ -49,6 +92,18 @@ export default function PreviewModal({
             ✕
           </button>
         </div>
+
+        {/* คำเตือน: จำนวนขุนไม่ครบ (ปกติต้องมี 2 ตัว: ขาว 1 + แดง 1) */}
+        {kingsIncomplete && (
+          <div className="mx-4 mt-3 px-3 py-2 rounded-lg bg-amber-950/70 border border-amber-600 text-amber-200 text-xs flex items-start gap-2">
+            <span className="text-base leading-none">⚠️</span>
+            <span>
+              พบขุนเพียง <strong>{kingCount}</strong> ตัว (ปกติกระดานต้องมี{" "}
+              <strong>{EXPECTED_KINGS}</strong> ตัว: ขาว 1 + แดง 1) —{" "}
+              <strong>อาจลืมเลือกขุน</strong> ตรวจสอบอีกครั้งก่อน Submit
+            </span>
+          </div>
+        )}
 
         <div className="p-4 overflow-y-auto grid grid-cols-8 gap-2 bg-slate-950/60">
           {cells.map((cell) => {
@@ -81,6 +136,37 @@ export default function PreviewModal({
               </div>
             );
           })}
+        </div>
+
+        {/* JSON ของการวางตำแหน่งหมาก */}
+        <div className="px-4 py-3 border-t border-slate-800 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => setShowJson((v) => !v)}
+              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg text-xs font-medium cursor-pointer"
+            >
+              {showJson ? "▾ ซ่อน JSON ตำแหน่งหมาก" : "▸ แสดง JSON ตำแหน่งหมาก"}
+            </button>
+            <button
+              onClick={copyJson}
+              className="px-3 py-1.5 bg-fuchsia-600 hover:bg-fuchsia-500 rounded-lg text-xs font-medium cursor-pointer"
+            >
+              {copied ? "✅ คัดลอกแล้ว" : "📋 คัดลอก JSON"}
+            </button>
+            <span className="text-[11px] text-slate-500">
+              {toLabeledPieces(cells).length} ชิ้น
+            </span>
+            <span
+              className={`text-[11px] ${kingsIncomplete ? "text-amber-400" : "text-slate-500"}`}
+            >
+              · ขุน {kingCount}/{EXPECTED_KINGS}
+            </span>
+          </div>
+          {showJson && (
+            <pre className="max-h-48 overflow-auto rounded-lg bg-slate-950 border border-slate-800 p-3 text-[11px] font-mono text-emerald-300 whitespace-pre">
+              {piecesJson}
+            </pre>
+          )}
         </div>
 
         <div className="p-4 border-t border-slate-800 flex justify-end gap-3">

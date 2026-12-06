@@ -94,6 +94,22 @@ export interface BatchPayload {
   };
   labeled_pieces: LabeledPiecePayload[];
   unlabeled_as_empty_rule?: string;
+  /** เมื่อ true = อัปเดต dataset เดิม (ใช้ dataset_batch ระบุ) แทนการสร้างใหม่ */
+  edit?: boolean;
+  /** ลำดับ dataset (1, 2, 3, ...) — ใช้ระบุตอน edit */
+  dataset_batch?: number | string;
+}
+
+/** One dataset entry returned by GAS doGet */
+export interface DatasetItem {
+  dataset: number | string;
+  capture_image_url: string;
+  youtube_link_time: string;
+  grid_box_64: GridBoxPayload;
+  labeled_pieces: LabeledPiecePayload[];
+  /** batch_id / frame_id (optional — helps trace back) */
+  batch_id?: string;
+  frame_id?: string;
 }
 
 export interface GasResponse {
